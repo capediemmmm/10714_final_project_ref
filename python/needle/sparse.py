@@ -46,21 +46,17 @@ class CSRMatrix:
         self._shape = _shape_2d(shape)
         offsets = _integer_vector(row_offsets)
         indices = _integer_vector(col_indices)
-        _require_cpu_tensor(values)
-        if values.shape != (len(indices),):
-            raise ValueError("values must be a vector with one entry per column index")
-        self._pattern = cpu().CSRPattern(*self.shape, offsets, indices)
+
+        self._nnz = len(indices)
         self.values = values
+        self._pattern = cpu().CSRPattern(*self.shape, offsets, indices)
 
     @classmethod
     def from_coo(cls, rows, cols, values, shape, device=None, requires_grad=False):
-        """Sort and sum duplicate input coordinates, then drop exact zeros.
-
-        The host values initialize a new leaf tensor in CSR order. Gradients are
-        available on matrix.values for the retained, coalesced entries.
-        """
+        """Build a CSR matrix from host coordinates and values."""
         m, n = _shape_2d(shape)
-        rows, cols = _integer_vector(rows), _integer_vector(cols)
+        rows = _integer_vector(rows)
+        cols = _integer_vector(cols)
         if isinstance(values, Tensor):
             raise TypeError("from_coo expects host values; use the CSR constructor for a Tensor")
         data = np.asarray(values, dtype=np.float32)
@@ -74,13 +70,23 @@ class CSRMatrix:
             raise ValueError("CSR matrices require the native ndl.cpu() backend")
         if rows.size:
             order = np.lexsort((cols, rows))
-            rows, cols, data = rows[order], cols[order], data[order]
-            starts = np.flatnonzero(np.r_[True, (rows[1:] != rows[:-1]) | (cols[1:] != cols[:-1])])
-            data = np.add.reduceat(data, starts)
-            keep = data != 0
-            rows, cols, data = rows[starts][keep], cols[starts][keep], data[keep]
-        offsets = np.r_[0, np.cumsum(np.bincount(rows, minlength=m))]
-        return cls(offsets, cols, Tensor(data, device=device, requires_grad=requires_grad), (m, n))
+            rows = rows[order]
+            cols = cols[order]
+            data = data[order]
+
+            new_row = rows[1:] != rows[:-1]
+            new_col = cols[1:] != cols[:-1]
+            starts = np.flatnonzero(np.r_[True, new_row | new_col])
+
+            summed = np.add.reduceat(data, starts)
+            keep = summed != 0
+            rows = rows[starts][keep]
+            cols = cols[starts][keep]
+            data = summed[keep]
+        row_counts = np.bincount(rows, minlength=m)
+        offsets = np.r_[0, np.cumsum(row_counts)]
+        values = Tensor(data, device=device, requires_grad=requires_grad)
+        return cls(offsets, cols, values, (m, n))
 
     @property
     def shape(self):
@@ -96,7 +102,7 @@ class CSRMatrix:
 
     @property
     def nnz(self):
-        return self.values.shape[0]
+        return self._nnz
 
     @property
     def nbytes(self):
@@ -106,6 +112,18 @@ class CSRMatrix:
     def __matmul__(self, other):
         return spmm(self, other)
 
+    @property
+    def values(self):
+        return self._values
+
+    @values.setter
+    def values(self, values):
+        _require_cpu_tensor(values)
+        if values.shape != (self._nnz,):
+            raise ValueError("values must have one entry per stored CSR slot")
+        self._values = values
+
+
 
 def _check_product(shape, x):
     _require_cpu_tensor(x)
@@ -114,11 +132,17 @@ def _check_product(shape, x):
 
 
 def _multiply(matrix, values, x, transpose):
-    rows = matrix.shape[1 if transpose else 0]
+    rows, cols = matrix.shape
+    out_rows = cols if transpose else rows
     width = x.shape[1]
-    out = x.device.empty((rows, width))
-    matrix._pattern.multiply(values.compact()._handle, x.compact()._handle,
-                             out._handle, width, transpose)
+
+    values = values.compact()
+    x = x.compact()
+    out = x.device.empty((out_rows, width))
+
+    matrix._pattern.multiply(
+        values._handle, x._handle, out._handle, width, transpose
+    )
     return out
 
 
@@ -134,11 +158,15 @@ class _CSRMatMul(TensorOp):
 
     def gradient(self, out_grad, node):
         values, x = node.inputs
-        row_vectors, col_vectors = (x, out_grad) if self.transpose else (out_grad, x)
-        dvalues = _SampledDot(self.matrix)(row_vectors, col_vectors)
-        dx = _CSRMatMul(self.matrix, not self.transpose)(values, out_grad)
-        return dvalues, dx
+        sampled_dot = _SampledDot(self.matrix)
 
+        if self.transpose:
+            dvalues = sampled_dot(x, out_grad)
+        else:
+            dvalues = sampled_dot(out_grad, x)
+
+        dx = _CSRMatMul(self.matrix, transpose=not self.transpose)(values, out_grad)
+        return dvalues, dx
 
 class _SampledDot(TensorOp):
     """Return <row_vectors[i], col_vectors[j]> at every stored (i, j)."""
@@ -147,16 +175,19 @@ class _SampledDot(TensorOp):
         self.matrix = matrix
 
     def compute(self, row_vectors, col_vectors):
-        out = row_vectors.device.empty((self.matrix.nnz,))
-        self.matrix._pattern.value_gradient(col_vectors.compact()._handle,
-                                            row_vectors.compact()._handle,
-                                            out._handle, row_vectors.shape[1])
+        rows = row_vectors.compact()
+        cols = col_vectors.compact()
+        width = rows.shape[1]
+        out = rows.device.empty((self.matrix.nnz,))
+
+        self.matrix._pattern.value_gradient(cols._handle, rows._handle, out._handle, width)
         return out
 
     def gradient(self, out_grad, node):
         rows, cols = node.inputs
-        return (_CSRMatMul(self.matrix)(out_grad, cols),
-                _CSRMatMul(self.matrix, transpose=True)(out_grad, rows))
+        drows = _CSRMatMul(self.matrix)(out_grad, cols)
+        dcols = _CSRMatMul(self.matrix, transpose=True)(out_grad, rows)
+        return drows, dcols
 
 
 class _FixedCSRMatMul(TensorOp):

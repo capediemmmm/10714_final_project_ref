@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+import scipy
 
 import numpy as np
 
@@ -30,55 +31,112 @@ def save_json(path, result):
     tmp.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n')
     tmp.replace(path)
 
-
-def worker(args):
-    import scipy
+def run_training(args, layout, seed):
     check_data(args.data)
     graph = load_cora(args.data)
-    features = graph.features.shape[1]
-    classes = int(graph.labels.max()) + 1
-    labels, val_mask, test_mask = graph.labels, graph.val_mask, graph.test_mask
     device = ndl.cpu()
-    config = dict(hidden=args.hidden, epochs=args.epochs, lr=args.lr, weight_decay=args.decay,
-                  dropout=args.dropout, warmup=args.warmup, validation_interval=args.validate_every)
-    info = dict(nodes=len(labels), features=features, classes=classes, nonzeros=len(graph.values),
-                train=int(graph.train_mask.sum()), validation=int(val_mask.sum()), test=int(test_mask.sum()))
-    adj = make_adjacency(graph, args.layout, device=device)
-    adjacency_bytes = adj.nbytes if args.layout == 'sparse' else adj.shape[0] * adj.shape[1] * 4
+
+    features = graph.features.shape[1]
+    labels = graph.labels
+    classes = int(labels.max()) + 1
+    val_mask = graph.val_mask
+    test_mask = graph.test_mask
+
+    graph_info = {
+        'nodes': len(labels),
+        'features': features,
+        'classes': classes,
+        'nonzeros': len(graph.values),
+        'train': int(graph.train_mask.sum()),
+        'validation': int(val_mask.sum()),
+        'test': int(test_mask.sum()),
+    }
+
+    adj = make_adjacency(graph, layout, device=device)
+    if layout == 'sparse':
+        adjacency_bytes = adj.nbytes
+    else:
+        rows, cols = adj.shape
+        adjacency_bytes = rows * cols * 4  # float32 uses 4 bytes per entry
+
     inputs = prepare_inputs(graph, device=device)
     del graph
-    seed = args.seeds[0]
+
     np.random.seed(seed)
     model = GCN(features, args.hidden, classes, dropout=args.dropout, device=device)
-    optimizer = ndl.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.decay)
+    params = model.parameters()
+    optimizer = ndl.optim.Adam(params, lr=args.lr, weight_decay=args.decay)
+
     history = []
-    best_accuracy = -1
+    best_accuracy = -1.0
+
     for epoch in range(1, args.epochs + 1):
         start = time.perf_counter()
         loss = train_epoch(model, adj, inputs, optimizer)
         elapsed = time.perf_counter() - start
-        record = dict(epoch=epoch, loss=float(loss), seconds=elapsed)
-        if epoch % args.validate_every == 0 or epoch == args.epochs:
-            accuracy = float(evaluate(model, adj, inputs, labels, val_mask))
-            record['val_accuracy'] = accuracy
-            if accuracy > best_accuracy:
-                best_accuracy = accuracy
-                best_epoch = epoch
-                best_weights = [p.numpy().copy() for p in model.parameters()]
+
+        record = {
+            'epoch': epoch,
+            'loss': float(loss),
+            'seconds': elapsed,
+        }
         history.append(record)
-    for param, weight in zip(model.parameters(), best_weights):
+
+        if epoch % args.validate_every != 0 and epoch != args.epochs:
+            continue
+
+        accuracy = float(evaluate(model, adj, inputs, labels, val_mask))
+        record['val_accuracy'] = accuracy
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            best_epoch = epoch
+            best_weights = [param.numpy().copy() for param in params]
+
+    for param, weight in zip(params, best_weights):
         param.data = ndl.Tensor(weight, device=device, requires_grad=False)
+
     test_accuracy = float(evaluate(model, adj, inputs, labels, test_mask))
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return dict(layout=args.layout, seed=seed, config=config, graph=info, adjacency_bytes=adjacency_bytes,
-                peak_rss_bytes=int(peak if sys.platform == 'darwin' else peak * 1024),
-                median_epoch_s=statistics.median(e['seconds'] for e in history[args.warmup:]),
-                selected_epoch=best_epoch, validation_accuracy=best_accuracy,
-                test_accuracy=test_accuracy, history=history,
-                environment=dict(platform=platform.platform(), architecture=platform.machine(),
-                                 python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
-                                 backend=str(device), thread_settings={k: os.environ.get(k) for k in
-                                 ['OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','VECLIB_MAXIMUM_THREADS']}))
+
+    peak_rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform != 'darwin':
+        peak_rss_bytes *= 1024
+
+    epoch_times = [record['seconds'] for record in history[args.warmup:]]
+
+    return {
+        'layout': layout,
+        'seed': seed,
+        'config': {
+            'hidden': args.hidden,
+            'epochs': args.epochs,
+            'lr': args.lr,
+            'weight_decay': args.decay,
+            'dropout': args.dropout,
+            'warmup': args.warmup,
+            'validation_interval': args.validate_every,
+        },
+        'graph': graph_info,
+        'adjacency_bytes': adjacency_bytes,
+        'peak_rss_bytes': int(peak_rss_bytes),
+        'median_epoch_s': statistics.median(epoch_times),
+        'selected_epoch': best_epoch,
+        'validation_accuracy': best_accuracy,
+        'test_accuracy': test_accuracy,
+        'history': history,
+        'environment': {
+            'platform': platform.platform(),
+            'architecture': platform.machine(),
+            'python': platform.python_version(),
+            'numpy': np.__version__,
+            'scipy': scipy.__version__,
+            'backend': str(device),
+            'thread_settings': {
+                'OPENBLAS_NUM_THREADS': os.environ.get('OPENBLAS_NUM_THREADS'),
+                'OMP_NUM_THREADS': os.environ.get('OMP_NUM_THREADS'),
+                'VECLIB_MAXIMUM_THREADS': os.environ.get('VECLIB_MAXIMUM_THREADS'),
+            },
+        },
+    }
 
 
 def main():
@@ -93,30 +151,59 @@ def main():
     parser.add_argument('--dropout', type=float, default=0.5)
     parser.add_argument('--lr', type=float, default=0.01)
     parser.add_argument('--decay', type=float, default=0.0005)
-    parser.add_argument('--layout', choices=['sparse','dense'], help=argparse.SUPPRESS)
-    args=parser.parse_args()
+    parser.add_argument('--layout', choices=('sparse', 'dense'), help=argparse.SUPPRESS)
+    parser.add_argument('--seed', type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
     if not 0 <= args.warmup < args.epochs or args.validate_every < 1:
         parser.error('need 0 <= warmup < epochs and validate-every >= 1')
-    if args.layout:
-        print(json.dumps(worker(args), allow_nan=False))
+
+    if args.layout is not None:
+        if args.seed is None:
+            parser.error('--layout requires --seed')
+        result = run_training(args, args.layout, args.seed)
+        print(json.dumps(result, allow_nan=False))
         return
-    runs=[]
-    for i,seed in enumerate(args.seeds):
-        # Alternate order across pairs to reduce systematic warm-machine effects.
-        layouts = ('sparse','dense') if i % 2 == 0 else ('dense','sparse')
+
+    base_cmd = [
+        sys.executable, '-m', 'apps.experiment',
+        '--data', str(args.data),
+        '--epochs', str(args.epochs),
+        '--warmup', str(args.warmup),
+        '--validate-every', str(args.validate_every),
+        '--hidden', str(args.hidden),
+        '--dropout', str(args.dropout),
+        '--lr', str(args.lr),
+        '--decay', str(args.decay),
+    ]
+
+    env = os.environ.copy()
+    env['OPENBLAS_NUM_THREADS'] = '1'
+    env['OMP_NUM_THREADS'] = '1'
+    env['VECLIB_MAXIMUM_THREADS'] = '1'
+
+    runs = []
+    layouts = ('sparse', 'dense')
+    for seed in args.seeds:
         for layout in layouts:
-            cmd=[sys.executable,'-m','apps.experiment','--data',str(args.data),'--seeds',str(seed),
-                 '--layout',layout,'--epochs',str(args.epochs),'--warmup',str(args.warmup),
-                 '--validate-every',str(args.validate_every),'--hidden',str(args.hidden),
-                 '--dropout',str(args.dropout),'--lr',str(args.lr),'--decay',str(args.decay)]
-            env = dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', VECLIB_MAXIMUM_THREADS='1')
-            finished=subprocess.run(cmd,env=env,check=True,stdout=subprocess.PIPE,text=True)
-            # The homework backend prints its selected implementation on import.
-            row=json.loads(finished.stdout.splitlines()[-1])
+            cmd = base_cmd + ['--layout', layout, '--seed', str(seed)]
+            finished = subprocess.run(
+                cmd, env=env, check=True, stdout=subprocess.PIPE, text=True
+            )
+
+            # Needle may print a backend message before the JSON result.
+            row = json.loads(finished.stdout.splitlines()[-1])
             runs.append(row)
-            print(f"{layout:6s} seed {seed} | {row['median_epoch_s']:.4f} s/epoch | "
-                  f"val {row['validation_accuracy']:.3f} | test {row['test_accuracy']:.3f}", flush=True)
-    save_json(args.output, dict(runs=runs))
+            print(
+                f"{layout:6s} seed {seed} | {row['median_epoch_s']:.4f} s/epoch | "
+                f"val {row['validation_accuracy']:.3f} | test {row['test_accuracy']:.3f}",
+                flush=True,
+            )
+
+        # Alternate which layout runs first for each seed.
+        layouts = layouts[::-1]
+
+    save_json(args.output, {'runs': runs})
 
 
 if __name__ == '__main__':
